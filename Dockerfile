@@ -114,19 +114,11 @@ RUN chmod +x /entrypoint.sh
 # package needed); without it TS3 warns that the "C" locale may misbehave with
 # non-ASCII names.
 #
-# STRONGMEM=4 + BIGBLOCK=0 harden box64's memory-model emulation: the x86 TS3
-# binary is heavily threaded, and on arm64's weaker ordering box64's default weak
-# barriers let threads race on glibc malloc/shm metadata. STRONGMEM=4 mimics x86
-# TSO (like QEMU) and is the strongest setting; BIGBLOCK=0 is box64's recommended
-# setting for heavily-threaded programs. Upstream labels level 4 "for evaluation
-# purposes", so re-check crash behaviour whenever box64 is bumped.
-#
-# Why 4 and not 3: on this exact workload the previous QEMU-based image was
-# effectively crash-free over years, while box64 with STRONGMEM=3 still produced
-# a rare hard crash ("double free detected in tcache", a core dump) plus a benign
-# but frequent accounting hiccup (see the accounting note in the README). The x86
-# binary genuinely relies on TSO, so we match QEMU's ordering. Trade-off is some
-# emulation speed, which a TS3 server (not CPU-bound) can absorb.
+# STRONGMEM=4 is box64's strictest emulation of x86 memory ordering (upstream
+# labels it "for evaluation purposes") and BIGBLOCK=0 is its recommendation for
+# heavily threaded programs. Both are a precaution, not a proven fix: on one
+# production host, raising STRONGMEM from 3 to 4 left the rate of TS3's
+# accounting exits unchanged (about one per 5-6 days, July-December 2026).
 #
 # LD_LIBRARY_PATH=/opt/ts3 is set only for the server process (entrypoint), not
 # image-wide: that directory holds x86 libs native tools have no business seeing.

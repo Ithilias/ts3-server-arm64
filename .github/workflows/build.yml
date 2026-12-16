@@ -69,9 +69,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test (server starts and becomes healthy)
+      - name: Smoke test (healthy, watchdog recovers a hang, clean stop)
         run: |
           set -euo pipefail
+          # Releases up to v1.1.1 have no scripts/ and no watchdog; the scheduled
+          # rebuild checks the latest one out, so it gets the plain health check.
+          if [ -f scripts/smoke-test.sh ]; then
+            exec bash scripts/smoke-test.sh "$SMOKE_IMAGE"
+          fi
           docker run -d --name ts3-smoke -e TS3_QUERY_ADMIN_PASSWORD=smoke-test "$SMOKE_IMAGE"
           # start-period is 90s and the first check runs after 30s; give box64 a
           # generous window before declaring the image broken.
