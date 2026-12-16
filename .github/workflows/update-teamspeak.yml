@@ -101,25 +101,9 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test (server starts and becomes healthy)
+      - name: Smoke test (healthy, watchdog recovers a hang, clean stop)
         if: steps.gate.outputs.proceed == 'true'
-        run: |
-          set -euo pipefail
-          docker run -d --name ts3-smoke -e TS3_QUERY_ADMIN_PASSWORD=smoke-test ts3-server-arm64:smoke
-          for _ in $(seq 1 60); do
-            status="$(docker inspect -f '{{.State.Health.Status}}' ts3-smoke 2>/dev/null || echo gone)"
-            running="$(docker inspect -f '{{.State.Running}}' ts3-smoke 2>/dev/null || echo false)"
-            echo "health=$status running=$running"
-            if [ "$status" = healthy ]; then break; fi
-            if [ "$running" != true ]; then break; fi
-            sleep 5
-          done
-          docker logs ts3-smoke 2>&1 | tail -n 50
-          if [ "$status" != healthy ]; then
-            echo "::error::Bumped image did not become healthy (health=$status running=$running)"
-            exit 1
-          fi
-          docker rm -f ts3-smoke >/dev/null
+        run: bash scripts/smoke-test.sh ts3-server-arm64:smoke
 
       - name: Open pull request
         if: steps.gate.outputs.proceed == 'true'
@@ -144,7 +128,7 @@ jobs:
           fi
           body="Automated bump of the pinned TeamSpeak 3 server version and checksum (**${CUR} → ${NEW}**).
 
-          The SHA256 comes from TeamSpeak's own \`teamspeak.com/versions/server.json\`, the same source as the version. The build verifies the downloaded tarball against it, so it catches corrupt or swapped downloads, but it is not an independent attestation. The image was built and smoke-tested (healthy under box64) in CI before this PR was opened.
+          The SHA256 comes from TeamSpeak's own \`teamspeak.com/versions/server.json\`, the same source as the version. The build verifies the downloaded tarball against it, so it catches corrupt or swapped downloads, but it is not an independent attestation. The image was built and smoke-tested in CI before this PR was opened (healthy, watchdog recovers a frozen server, clean stop).
 
           Review, merge, then push a \`vX.Y.Z\` tag to publish."
           if ! gh pr create --base "$BASE" --head "$branch" \

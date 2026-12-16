@@ -3,24 +3,88 @@ set -euo pipefail
 
 DATA_DIR=/data
 TS3_BIN=/opt/ts3/ts3server
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 
 log() { printf '[entrypoint] %s\n' "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
-# --- Docker HEALTHCHECK entrypoint (runs before any privilege work) ----------
-# Probes the SSH query port if ssh is enabled, otherwise the default port of
-# the first other enabled protocol (raw 10011, http 10080, https 10443).
-# Override TS3_HEALTHCHECK_PORT for anything else (e.g. a custom ini).
+# Probes the voice port, never ServerQuery: TS3's SSH query mishandles
+# overlapping connections (permanent listener hang, later an EBADF crash).
+# Sends step 0 of the client handshake (TS3INIT1, 3.x client version) and
+# expects step 1 back; the server creates no client and logs nothing for it.
+# One printf on purpose: nc -u sends every read as its own datagram, so a
+# second writer can split the packet in two under load.
+# Returns 0 on an answer, 1 when the port stays silent (a hung server), 2 when
+# nothing listens (a closed port is refused at once, a silent one hits nc -w).
+probe() {
+  local port="${TS3_HEALTHCHECK_PORT:-${TS3_VOICE_PORT:-9987}}" start reply
+  start="${EPOCHREALTIME//[.,]/}"
+  reply="$(printf 'TS3INIT1\x00\x65\x00\x00\x88\x5d\x65\x36\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' \
+    | timeout 4 nc -u -w 2 127.0.0.1 "$port" 2>/dev/null \
+    | head -c 12 | od -An -tx1 | tr -d ' \n')" || true
+  [[ "$reply" == 545333494e49543100658801 ]] && return 0
+  (( ${EPOCHREALTIME//[.,]/} - start < 1000000 )) && return 2
+  return 1
+}
+
 if [[ "${1:-}" == "healthcheck" ]]; then
-  protos=",${TS3_QUERY_PROTOCOLS:-ssh},"
-  if [[ -n "${TS3_HEALTHCHECK_PORT:-}" ]]; then port="$TS3_HEALTHCHECK_PORT"
-  elif [[ "$protos" == *,ssh,* ]];   then port="${TS3_QUERY_SSH_PORT:-10022}"
-  elif [[ "$protos" == *,raw,* ]];   then port=10011
-  elif [[ "$protos" == *,http,* ]];  then port=10080
-  elif [[ "$protos" == *,https,* ]]; then port=10443
-  else port="${TS3_QUERY_SSH_PORT:-10022}"
-  fi
-  exec nc -z 127.0.0.1 "$port"
+  probe || exit 1
+  exit 0
+fi
+
+# Re-entered as the server user from Launch below. Runs the server as a child
+# and SIGKILLs it after TS3_WATCHDOG_FAILURES silent probes in a row, so the
+# container exits and the restart policy recovers it. Docker itself never
+# restarts an unhealthy container, and a hung server has been seen to ignore
+# SIGTERM. Arms only after the first answer, so a wrong probe port leaves the
+# container unhealthy instead of in a kill loop. A closed port (virtual server
+# stopped or moved) is not counted, so it cannot take the whole instance down.
+if [[ "${1:-}" == "supervise" ]]; then
+  shift
+  interval="${TS3_WATCHDOG_INTERVAL:-30}" max_failures="${TS3_WATCHDOG_FAILURES:-4}"
+  port="${TS3_HEALTHCHECK_PORT:-${TS3_VOICE_PORT:-9987}}"
+  stopping=0 server=""
+  trap 'stopping=1; [[ -z "$server" ]] || kill -TERM "$server" 2>/dev/null || true' TERM INT
+  env LD_LIBRARY_PATH=/opt/ts3 box64 "$TS3_BIN" "$@" &
+  server=$!
+  (( stopping )) && kill -TERM "$server" 2>/dev/null
+  armed=0 failures=0 unarmed=0 closed_logged=0
+  while (( ! stopping )); do
+    sleep "$interval" & sleeper=$!
+    # Wakes on whichever comes first: the server exiting, the interval, a signal.
+    wait -n "$server" "$sleeper" 2>/dev/null || true
+    kill "$sleeper" 2>/dev/null || true
+    (( stopping )) && break
+    kill -0 "$server" 2>/dev/null || break
+    result=0; probe || result=$?
+    if (( result == 0 )); then
+      (( armed )) || log "watchdog armed: voice port $port/udp answers"
+      armed=1 failures=0 closed_logged=0
+    elif (( ! armed )); then
+      unarmed=$(( unarmed + 1 ))
+      (( unarmed == 10 )) && log "watchdog not armed: no answer on $port/udp after 10 probes; check TS3_HEALTHCHECK_PORT"
+    elif (( result == 2 )); then
+      (( closed_logged )) || log "watchdog: nothing listens on $port/udp (virtual server stopped?); not counted"
+      closed_logged=1
+    else
+      failures=$(( failures + 1 ))
+      log "watchdog: no answer on $port/udp ($failures/$max_failures)"
+      if (( failures >= max_failures )); then
+        log "watchdog: server unresponsive, threads by state and wait channel before SIGKILL:"
+        for task in /proc/"$server"/task/*; do
+          stat="$(<"$task/stat")"; stat="${stat##*) }"
+          printf '%s %s\n' "${stat%% *}" "$(<"$task/wchan")"
+        done 2>/dev/null | sort | uniq -c | sed 's/^/[entrypoint]   /' || true
+        kill -KILL "$server" 2>/dev/null || true
+        break
+      fi
+    fi
+  done
+  # A signal interrupts wait with a status > 128; keep waiting for the real exit.
+  while kill -0 "$server" 2>/dev/null; do wait "$server" 2>/dev/null || true; done
+  rc=0; wait "$server" 2>/dev/null || rc=$?
+  log "server exited with status $rc"
+  exit "$rc"
 fi
 
 # --- Validate env --------------------------------------------------------------
@@ -43,6 +107,10 @@ for v in TS3_VOICE_PORT TS3_FILETRANSFER_PORT TS3_QUERY_SSH_PORT TS3_HEALTHCHECK
 done
 check_id PUID
 check_id PGID
+[[ "${TS3_WATCHDOG:-1}" =~ ^[01]$ ]] || die "TS3_WATCHDOG must be 0 or 1, got: '$TS3_WATCHDOG'"
+for v in TS3_WATCHDOG_INTERVAL TS3_WATCHDOG_FAILURES; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, got: '${!v}'"
+done
 if [[ -n "${TS3_QUERY_PROTOCOLS:-}" ]] \
    && ! [[ "$TS3_QUERY_PROTOCOLS" =~ ^(raw|ssh|http|https)(,(raw|ssh|http|https))*$ ]]; then
   die "TS3_QUERY_PROTOCOLS must be a comma-separated list of raw,ssh,http,https, got: '$TS3_QUERY_PROTOCOLS'"
@@ -83,8 +151,8 @@ if [[ "$(id -u)" == 0 ]]; then
   done
   mkdir -p "$DATA_DIR/logs" "$DATA_DIR/crashdumps"
 
-  # Ensure 127.0.0.1 is exempt from query flood protection so our healthcheck
-  # (and local tooling) never gets auto-banned. Operators add their own IPs here.
+  # Ensure 127.0.0.1 is exempt from query flood protection so local tooling
+  # never gets auto-banned. Operators add their own IPs here.
   if [[ ! -e "$ALLOWLIST" ]]; then
     printf '127.0.0.1\n' > "$ALLOWLIST"
   fi
@@ -178,6 +246,10 @@ if [[ -n "$ADMIN_PASSWORD" ]]; then
 fi
 unset ADMIN_PASSWORD
 
-log "starting TeamSpeak 3 server (box64) ..."
 cd "$DATA_DIR"
+if [[ "${TS3_WATCHDOG:-1}" == 1 ]]; then
+  log "starting TeamSpeak 3 server (box64) with watchdog ..."
+  exec "${RUN_AS[@]}" "$SELF" supervise "${LAUNCH_ARGS[@]}"
+fi
+log "starting TeamSpeak 3 server (box64) ..."
 exec "${RUN_AS[@]}" env LD_LIBRARY_PATH=/opt/ts3 box64 "$TS3_BIN" "${LAUNCH_ARGS[@]}"

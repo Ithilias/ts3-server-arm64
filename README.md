@@ -11,7 +11,8 @@ build of the server, and box64 is the fastest way to run the x86 one.
   the TeamSpeak tarball is checked against a pinned SHA256. No proprietary
   binaries live in this repo.
 - **Safe defaults.** The server runs as a non-root user, only SSH ServerQuery is
-  enabled, config comes from env vars, and a healthcheck is built in.
+  enabled, config comes from env vars, and a healthcheck plus a watchdog that
+  kills a hung server (so a restart policy can bring it back) are built in.
 - **No surprise updates.** Nothing is downloaded on container start; TeamSpeak
   upgrades arrive as a reviewable PR and a new image tag.
 
@@ -63,7 +64,10 @@ keeps its state in the database, so regenerating it loses nothing.
 | `TS3_FILETRANSFER_PORT` | `30033` | File transfer TCP port |
 | `TS3_QUERY_SSH_PORT` | `10022` | SSH ServerQuery port |
 | `TS3_QUERY_PROTOCOLS` | `ssh` | ServerQuery protocols; keep `ssh` only |
-| `TS3_HEALTHCHECK_PORT` | SSH port | Port the healthcheck probes; without `ssh`: raw `10011`, http `10080`, https `10443` |
+| `TS3_HEALTHCHECK_PORT` | voice port | UDP voice port the healthcheck and watchdog probe; set it if the virtual server's port differs from `TS3_VOICE_PORT`. Up to v1.1.1 this was the TCP ServerQuery port |
+| `TS3_WATCHDOG` | `1` | `0` runs the server without the watchdog |
+| `TS3_WATCHDOG_INTERVAL` | `30` | Seconds between watchdog probes |
+| `TS3_WATCHDOG_FAILURES` | `4` | Failed probes in a row before the watchdog kills the server |
 | `TS3_QUERY_ADMIN_PASSWORD` | unset | `serveradmin` password, applied on first boot only |
 | `TS3_QUERY_ADMIN_PASSWORD_FILE` | unset | Same, read from a file such as a Docker secret |
 | `TS3SERVER_INI` | unset | Use your own ini instead of the generated one |
@@ -71,6 +75,16 @@ keeps its state in the database, so regenerating it loses nothing.
 | `TZ` | UTC | Timezone for log timestamps |
 
 - Invalid ports, ids or protocols stop the container with a clear error.
+- The healthcheck and the watchdog send the first packet of a client handshake
+  to the voice port and expect TeamSpeak's answer; no client is created. After
+  `TS3_WATCHDOG_FAILURES` failures in a row the watchdog kills the server, the
+  container exits and `restart: unless-stopped` starts it again. Docker itself
+  never restarts an unhealthy container. The watchdog only arms after the first
+  successful probe, so a wrong `TS3_HEALTHCHECK_PORT` leaves the container
+  unhealthy instead of restarting it in a loop, with a log warning after ten
+  probes. A closed voice port (virtual server stopped or moved) is not counted
+  as a failure. The probe goes to `127.0.0.1`, so with your own `TS3SERVER_INI`
+  keep `voice_ip` on `0.0.0.0` (or include `127.0.0.1`).
 - TeamSpeak stores the voice port in its database when it creates the virtual
   server. On an existing install, changing `TS3_VOICE_PORT` alone has no effect;
   change the port in TeamSpeak too.
@@ -136,24 +150,32 @@ the `rsa-sha2-512` host key algorithm.
 - Never enable or publish the plaintext raw query (`10011`) on a public network.
 - Firewall the SSH ServerQuery port to the sources that need it, and add those
   IPs to `/data/query_ip_allowlist.txt` to exempt them from flood protection.
-  (`127.0.0.1` is seeded so the healthcheck is never banned.)
+  (`127.0.0.1` is seeded so local tools are never banned.)
 - To go beyond `no-new-privileges`, add `cap_drop: [ALL]` with
   `cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE]`. That is what the entrypoint
   needs to fix ownership and drop privileges. Alternatively, start the container
   with `user: "1000:1000"` and make sure `/data` is writable by that uid.
 
-## Known quirk: accounting "Bad file descriptor" restarts
+## Known issues
 
-```
-ERROR |Accounting | |failed to register local accounting service: Bad file descriptor
-```
+As of TeamSpeak 3.13.9 (December 2026):
 
-A long-standing TeamSpeak quirk around its `/dev/shm` accounting service, also
-seen on native x86 and under QEMU. It is benign: the server exits cleanly and
-`restart: unless-stopped` brings it back in about a second. Under box64 it
-happens more often than under QEMU; if it becomes disruptive, a QEMU-based
-image avoids it at a higher CPU cost. A real crash looks different: it leaves a
-core dump in `/data/crashdumps`.
+- **Overlapping SSH ServerQuery connections (TeamSpeak, also on native x86).**
+  In tests without emulation, two clients connecting and disconnecting at the
+  same time hung the query listener for good. With several sessions dropped
+  before login, the server also crashed about 15 minutes after it started
+  (`AddToSet epoll_ctl fail with 9`). The raw protocol was not affected. Keep
+  to one SSH query client at a time; the healthcheck uses the voice port for
+  this reason.
+- **Accounting exits (seen under box64).** `ERROR |Accounting | |failed to
+  register local accounting service: Bad file descriptor`, then a clean exit;
+  `restart: unless-stopped` brings the server back within seconds. On one
+  production host this image saw it about once every 5 to 6 days. The cause is
+  not known, and it did not occur in the native x86 tests.
+- **Hangs (seen under box64).** Heap corruption (`corrupted size vs.
+  prev_size`, `malloc(): unaligned tcache chunk detected`) has left the server
+  running but unresponsive and ignoring SIGTERM. The watchdog kills it,
+  logging the server's thread states first.
 
 ## Building and maintaining
 

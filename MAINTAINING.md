@@ -15,8 +15,13 @@ No build stage runs x86 code, so a native arm64 build needs no emulation.
 ## CI and releases
 
 [`build.yml`](.github/workflows/build.yml) builds every pull request, `v*` tag,
-weekly schedule and manual run. Each build starts the image and must reach
-`healthy` before anything is pushed. Pull requests are never pushed.
+weekly schedule and manual run. Each build runs
+[`scripts/smoke-test.sh`](scripts/smoke-test.sh) before anything is pushed: the
+image must become healthy, the watchdog must kill a frozen (SIGSTOPped) server,
+the container must come back after `docker start`, and `docker stop` must shut
+the server down cleanly. Scheduled rebuilds of releases up to v1.1.1, which
+have no `scripts/`, only check that the image becomes healthy. Pull requests
+are never pushed. To run it on an arm64 host: `scripts/smoke-test.sh <image>`.
 
 To release, merge to `master` and push a tag:
 
@@ -68,9 +73,9 @@ git ls-remote https://github.com/ptitSeb/box64 refs/tags/v0.4.5
 ```
 
 box64 releases can regress emulation, so bump deliberately and watch a test
-server for crashes. The `STRONGMEM=4` setting the image relies on is labelled
-"for evaluation purposes" upstream; see the comments in the
-[`Dockerfile`](Dockerfile) for why it is used.
+server for crashes. The `STRONGMEM=4` setting is labelled "for evaluation
+purposes" upstream; the [`Dockerfile`](Dockerfile) comments say what is known
+about its effect.
 
 ## Housekeeping
 
