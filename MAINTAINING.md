@@ -19,8 +19,9 @@ weekly schedule and manual run. Each build runs
 [`scripts/smoke-test.sh`](scripts/smoke-test.sh) before anything is pushed: the
 image must become healthy, the watchdog must kill a frozen (SIGSTOPped) server,
 the container must come back after `docker start`, and `docker stop` must shut
-the server down cleanly. Pull requests are never pushed. To run it on an arm64
-host: `scripts/smoke-test.sh <image>`.
+the server down cleanly. Scheduled rebuilds of releases up to v1.1.1, which
+have no `scripts/`, only check that the image becomes healthy. Pull requests
+are never pushed. To run it on an arm64 host: `scripts/smoke-test.sh <image>`.
 
 To release, merge to `master` and push a tag:
 

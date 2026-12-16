@@ -12,33 +12,43 @@ die() { log "ERROR: $*"; exit 1; }
 # overlapping connections (permanent listener hang, later an EBADF crash).
 # Sends step 0 of the client handshake (TS3INIT1, 3.x client version) and
 # expects step 1 back; the server creates no client and logs nothing for it.
+# One printf on purpose: nc -u sends every read as its own datagram, so a
+# second writer can split the packet in two under load.
+# Returns 0 on an answer, 1 when the port stays silent (a hung server), 2 when
+# nothing listens (a closed port is refused at once, a silent one hits nc -w).
 probe() {
-  local port="${TS3_HEALTHCHECK_PORT:-${TS3_VOICE_PORT:-9987}}" reply
-  reply="$( { printf 'TS3INIT1\x00\x65\x00\x00\x88\x5d\x65\x36\x30'; head -c 17 /dev/zero; } \
+  local port="${TS3_HEALTHCHECK_PORT:-${TS3_VOICE_PORT:-9987}}" start reply
+  start="${EPOCHREALTIME//[.,]/}"
+  reply="$(printf 'TS3INIT1\x00\x65\x00\x00\x88\x5d\x65\x36\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' \
     | timeout 4 nc -u -w 2 127.0.0.1 "$port" 2>/dev/null \
     | head -c 12 | od -An -tx1 | tr -d ' \n')" || true
-  [[ "$reply" == 545333494e49543100658801 ]]
+  [[ "$reply" == 545333494e49543100658801 ]] && return 0
+  (( ${EPOCHREALTIME//[.,]/} - start < 1000000 )) && return 2
+  return 1
 }
 
 if [[ "${1:-}" == "healthcheck" ]]; then
-  probe
-  exit
+  probe || exit 1
+  exit 0
 fi
 
 # Re-entered as the server user from Launch below. Runs the server as a child
-# and SIGKILLs it after TS3_WATCHDOG_FAILURES failed probes in a row, so the
-# container exits and the restart policy recovers it.
-# Docker itself never restarts an unhealthy container, and a hung server has
-# been seen to ignore SIGTERM. Arms only after the first successful probe, so a
-# wrong probe port leaves the container unhealthy instead of in a kill loop.
+# and SIGKILLs it after TS3_WATCHDOG_FAILURES silent probes in a row, so the
+# container exits and the restart policy recovers it. Docker itself never
+# restarts an unhealthy container, and a hung server has been seen to ignore
+# SIGTERM. Arms only after the first answer, so a wrong probe port leaves the
+# container unhealthy instead of in a kill loop. A closed port (virtual server
+# stopped or moved) is not counted, so it cannot take the whole instance down.
 if [[ "${1:-}" == "supervise" ]]; then
   shift
   interval="${TS3_WATCHDOG_INTERVAL:-30}" max_failures="${TS3_WATCHDOG_FAILURES:-4}"
+  port="${TS3_HEALTHCHECK_PORT:-${TS3_VOICE_PORT:-9987}}"
+  stopping=0 server=""
+  trap 'stopping=1; [[ -z "$server" ]] || kill -TERM "$server" 2>/dev/null || true' TERM INT
   env LD_LIBRARY_PATH=/opt/ts3 box64 "$TS3_BIN" "$@" &
   server=$!
-  stopping=0
-  trap 'stopping=1; kill -TERM "$server" 2>/dev/null || true' TERM INT
-  armed=0 failures=0
+  (( stopping )) && kill -TERM "$server" 2>/dev/null
+  armed=0 failures=0 unarmed=0 closed_logged=0
   while (( ! stopping )); do
     sleep "$interval" & sleeper=$!
     # Wakes on whichever comes first: the server exiting, the interval, a signal.
@@ -46,16 +56,24 @@ if [[ "${1:-}" == "supervise" ]]; then
     kill "$sleeper" 2>/dev/null || true
     (( stopping )) && break
     kill -0 "$server" 2>/dev/null || break
-    if probe; then
-      (( armed )) || log "watchdog armed: voice port answers"
-      armed=1 failures=0
-    elif (( armed )); then
+    result=0; probe || result=$?
+    if (( result == 0 )); then
+      (( armed )) || log "watchdog armed: voice port $port/udp answers"
+      armed=1 failures=0 closed_logged=0
+    elif (( ! armed )); then
+      unarmed=$(( unarmed + 1 ))
+      (( unarmed == 10 )) && log "watchdog not armed: no answer on $port/udp after 10 probes; check TS3_HEALTHCHECK_PORT"
+    elif (( result == 2 )); then
+      (( closed_logged )) || log "watchdog: nothing listens on $port/udp (virtual server stopped?); not counted"
+      closed_logged=1
+    else
       failures=$(( failures + 1 ))
-      log "watchdog: probe failed ($failures/$max_failures)"
+      log "watchdog: no answer on $port/udp ($failures/$max_failures)"
       if (( failures >= max_failures )); then
         log "watchdog: server unresponsive, threads by state and wait channel before SIGKILL:"
         for task in /proc/"$server"/task/*; do
-          printf '%s %s\n' "$(cut -d' ' -f3 "$task/stat")" "$(<"$task/wchan")"
+          stat="$(<"$task/stat")"; stat="${stat##*) }"
+          printf '%s %s\n' "${stat%% *}" "$(<"$task/wchan")"
         done 2>/dev/null | sort | uniq -c | sed 's/^/[entrypoint]   /' || true
         kill -KILL "$server" 2>/dev/null || true
         break

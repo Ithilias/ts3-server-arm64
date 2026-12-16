@@ -48,6 +48,9 @@ docker run -d --name "$name" \
 
 wait_healthy "first start"
 echo "healthy"
+# The watchdog arms on its own probe, which can lag Docker's healthcheck.
+for _ in $(seq 1 30); do logs_contain 'watchdog armed' && break; sleep 2; done
+logs_contain 'watchdog armed' || fail "first start: watchdog did not arm"
 
 # SIGSTOP stands in for a hang: the process stays alive but stops answering.
 docker exec "$name" bash -c \
