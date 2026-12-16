@@ -66,6 +66,13 @@ docker start "$name" >/dev/null
 wait_healthy "restart after watchdog kill"
 echo "healthy again after restart"
 
+# Stopped mid-startup, TS3 dies from the SIGTERM (exit 143) instead of shutting
+# down, and the voice port answers before startup is done.
+for _ in $(seq 1 30); do
+  (( $(grep -c 'listening for ssh query' <<<"$(docker logs "$name" 2>&1)") >= 2 )) && break
+  sleep 2
+done
+
 start=$(date +%s)
 docker stop -t 30 "$name" >/dev/null
 took=$(( $(date +%s) - start ))
